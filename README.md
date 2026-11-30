@@ -10,6 +10,8 @@ Read and write Alteryx YXDB files from Python and C++.
 
 Built on [Alteryx's official open-source YXDB implementation](https://github.com/alteryx/OpenYXDB), released under GPLv3. This fork modernizes the build system, fixes bugs, adds cross-platform support, and wraps the C++ core in a Python package with first-class PyArrow, Pandas, and Polars integration.
 
+If OpenYXDB is useful to you, starring the repo helps other people find it.
+
 ## What changed from the Alteryx original
 
 - **Cross-platform support** -- builds and runs on Linux, macOS, and Windows (the original targeted Windows only)
