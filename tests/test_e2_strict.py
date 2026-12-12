@@ -69,45 +69,129 @@ def test_mixed_int32_widths_have_one_exact_parse(tmp_path: Path) -> None:
         }
 
 
-def test_multiple_exact_int32_parses_raise(tmp_path: Path) -> None:
+def test_negative_two_byte_and_four_byte_integers(tmp_path: Path) -> None:
     path = _write_e2(
-        tmp_path / "ambiguous.yxdb",
-        [("left", "Int32"), ("right", "Int32"), ("tail", "String")],
-        bytes.fromhex("06 09 06 00 81 00"),
+        tmp_path / "neg-ints.yxdb",
+        [
+            ("i16_neg2", "Int16"),
+            ("i32_neg2", "Int32"),
+            ("i64_neg2", "Int64"),
+            ("i64_pos4", "Int64"),
+            ("i32_neg4", "Int32"),
+            ("i64_neg8", "Int64"),
+        ],
+        (
+            bytes.fromhex("08 CA FF")  # -54 as 2-byte signed
+            + bytes.fromhex("08 CA FF")  # -54 as 2-byte signed
+            + bytes.fromhex("08 CA FF")  # -54 as 2-byte signed
+            + bytes.fromhex("09 1C DC 00 00")  # 56,348 as 4-byte signed
+            + b"\x09" + struct.pack("<i", -50_000)
+            + b"\x0a" + struct.pack("<q", -10_000_000_000)
+        ),
     )
     with Reader(str(path)) as reader:
-        with pytest.raises(openyxdb.FormatError, match="ambiguous Int32 encoding"):
+        assert reader.read_columns() == {
+            "i16_neg2": [-54],
+            "i32_neg2": [-54],
+            "i64_neg2": [-54],
+            "i64_pos4": [56_348],
+            "i32_neg4": [-50_000],
+            "i64_neg8": [-10_000_000_000],
+        }
+
+
+def test_one_byte_prefix_is_unsigned_for_all_integer_types(tmp_path: Path) -> None:
+    path = _write_e2(
+        tmp_path / "u8-ints.yxdb",
+        [("b", "Byte"), ("i16", "Int16"), ("i32", "Int32"), ("i64", "Int64")],
+        bytes.fromhex("07 C8 07 C8 07 FF 07 FF"),
+    )
+    with Reader(str(path)) as reader:
+        assert reader.read_columns() == {
+            "b": [200],
+            "i16": [200],
+            "i32": [255],
+            "i64": [255],
+        }
+
+
+def test_integer_prefix_wider_than_field_type_raises(tmp_path: Path) -> None:
+    cases = [
+        ("Byte", bytes.fromhex("08 01 00")),
+        ("Int16", bytes.fromhex("09 01 00 00 00")),
+        ("Int32", bytes.fromhex("0A 01 00 00 00 00 00 00 00")),
+        ("Int64", bytes.fromhex("0B 01 02 03 04")),
+    ]
+    for field_type, payload in cases:
+        path = _write_e2(tmp_path / f"wide-{field_type}.yxdb", [("v", field_type)], payload)
+        with Reader(str(path)) as reader:
+            with pytest.raises(openyxdb.FormatError, match="E2 Int:"):
+                reader.read_columns()
+
+
+def test_int32_before_date_needs_no_date_flag(tmp_path: Path) -> None:
+    # 4-byte Int32 ending in 0x00 followed directly by Date 2016-09-05.
+    path = _write_e2(
+        tmp_path / "int-then-date.yxdb",
+        [("id", "Int32"), ("d", "Date")],
+        bytes.fromhex("09 41 9A 01 00 0D 7A A6 00"),
+    )
+    with Reader(str(path)) as reader:
+        assert reader.read_columns() == {
+            "id": [105_025],
+            "d": [datetime.date(2016, 9, 5)],
+        }
+
+
+def test_float_zero_prefix_0x06_decodes(tmp_path: Path) -> None:
+    path = _write_e2(
+        tmp_path / "float-zero.yxdb",
+        [("z", "Float"), ("n", "Float"), ("v", "Float")],
+        b"\x06\x4b\x0b" + struct.pack("<f", 1.5),
+    )
+    with Reader(str(path)) as reader:
+        assert reader.read_columns() == {"z": [0.0], "n": [None], "v": [1.5]}
+
+
+def test_float_rejects_old_prefixes_and_truncated_payload(tmp_path: Path) -> None:
+    for prefix in (0x07, 0x08, 0x09, 0x0A, 0x0C):
+        path = _write_e2(
+            tmp_path / f"float-bad-{prefix:02x}.yxdb",
+            [("v", "Float")],
+            bytes([prefix, 0, 0, 0, 0]),
+        )
+        with Reader(str(path)) as reader:
+            with pytest.raises(openyxdb.FormatError, match="E2 Float: invalid prefix"):
+                reader.read_columns()
+    trunc = _write_e2(tmp_path / "float-trunc.yxdb", [("v", "Float")], b"\x0b\x01\x02\x03")
+    with Reader(str(trunc)) as reader:
+        with pytest.raises(openyxdb.FormatError):
             reader.read_columns()
 
 
-def test_failed_uniform_parse_that_reaches_09_still_checks_mixed_paths(
-    tmp_path: Path,
-) -> None:
-    path = _write_e2(
-        tmp_path / "failed-uniform-09.yxdb",
-        [("first", "Int32"), ("second", "Int32"), ("third", "Int32")],
-        bytes.fromhex("07 01 08 09 02 08 03 05"),
-    )
-    with Reader(str(path)) as reader:
-        with pytest.raises(openyxdb.FormatError, match="ambiguous Int32 encoding"):
-            reader.read_columns()
-
-
-def test_distinct_uniform_parses_without_09_raise(tmp_path: Path) -> None:
-    path = _write_e2(
-        tmp_path / "distinct-uniform.yxdb",
-        [("left", "Int32"), ("right", "Int32"), ("tail", "String")],
-        bytes.fromhex("06 07 05 81 00"),
-    )
-    with Reader(str(path)) as reader:
-        with pytest.raises(openyxdb.FormatError, match="ambiguous Int32 encoding"):
-            reader.read_columns()
+def test_truncated_integer_payloads_raise(tmp_path: Path) -> None:
+    cases = [
+        ("Int32", b"\x09\x01\x02\x03"),
+        ("Int64", b"\x0a\x01\x02\x03\x04"),
+    ]
+    for field_type, payload in cases:
+        path = _write_e2(tmp_path / f"trunc-{field_type}.yxdb", [("v", field_type)], payload)
+        with Reader(str(path)) as reader:
+            with pytest.raises(openyxdb.FormatError):
+                reader.read_columns()
 
 
 def test_invalid_integer_prefix_does_not_become_null(tmp_path: Path) -> None:
     path = _write_e2(tmp_path / "invalid-int.yxdb", [("value", "Int32")], b"\0")
     with Reader(str(path)) as reader:
-        with pytest.raises(openyxdb.FormatError, match="no exact match"):
+        with pytest.raises(openyxdb.FormatError, match="E2 Int: invalid prefix"):
+            reader.read_columns()
+
+
+def test_trailing_record_bytes_raise(tmp_path: Path) -> None:
+    path = _write_e2(tmp_path / "trailing.yxdb", [("value", "Int32")], b"\x07\x2a\x00")
+    with Reader(str(path)) as reader:
+        with pytest.raises(openyxdb.FormatError, match="trailing byte"):
             reader.read_columns()
 
 

@@ -21,43 +21,9 @@ if not ALL_FILES:
     pytest.skip("E2 corpus not available", allow_module_level=True)
 
 
-# Reviewed strict-decoder baseline. These files use encodings that are not yet
-# understood well enough to return values safely. Key by content hash so a
-# renamed or replaced fixture cannot inherit an expected failure by accident.
-KNOWN_UNSUPPORTED = {
-    "e68fc1f7a8771eab5a6c1637e827c7f1406c91180a24e5658b1fdd8dd7b1942e":
-        r"^E2: failed to decode record 0: no exact match for the declared schema$",
-    "fbc5b83fd88256eba152f79afe1811795b6e585831fc65225697dbcd681c8530":
-        r"^E2: failed to decode record 0: no exact match for the declared schema$",
-    "b06b54bf232f0e7889bd6bad96a45dde952aa0b95aeb721f63d6a19fd4db19e5":
-        r"^E2: failed to decode record 4: no exact match for the declared schema$",
-    "dec8f038dcce4a07ea425f8711c967134c4ccc31300cd51bc38d824f7730cae2":
-        r"^E2: failed to decode record 10: no exact match for the declared schema$",
-    "7dfb79432fde920670425606f24229afd713e82e165875469814cd917faf76c3":
-        r"^E2: ambiguous Int32 encoding in record 41$",
-    "7ab36db86d50b3aec6ec6620a3098a8c8b1a9fe031dd7b87359e4d3816cea66f":
-        r"^E2: ambiguous Int32 encoding in record 4537$",
-    "b39d8516fb12922e509a2b7ecef27b3cc59ea2d672aee703d73e768f5cf340ec":
-        r"^E2: failed to decode record 0: no exact match for the declared schema$",
-    "b1d89869879c269654c0407ebbda06b01f3453de8d5a7e4407a30982e8fb8f12":
-        r"^E2: ambiguous Int32 encoding in record 37$",
-    "7eca4c3cb1eeb0ad8e174989dd795d4f7b4127a828a549a8f45cc87162ec320e":
-        r"^E2: ambiguous Int32 encoding in record 205$",
-    "0016c205e7983f71438dcbd22101cdf559a0b3dcb7640e9d13db7c6aff535d48":
-        r"^E2: ambiguous Int32 encoding in record 5$",
-    "1099621aa7f5ba0fe48a1377d3146dc5ecd21f07476e0c71a21e404c8a7d9fcf":
-        r"^E2: ambiguous Int32 encoding in record 5$",
-    "9291a2eb0e072dbfb8b49757b5f06374d6ef8af1470921b1ad05c254ddb16262":
-        r"^E2: ambiguous Int32 encoding in record 32$",
-    "5eeddc560976e28ca8a1302887a6e5d667f0bde996dc58bc779040c4bc5dddb3":
-        r"^E2: ambiguous Int32 encoding in record 68$",
-    "6a41c1522c60d1d2b778fd7a3c3d220163b46219f966329747ce67cdd4d999f4":
-        r"^E2: ambiguous Int32 encoding in record 48789$",
-    "9ad5fe00a6e9e0184a6b1c35a85b5d937151ffd82a3d880fd099e910059d3bf4":
-        r"^E2: ambiguous Int32 encoding in record 0$",
-    "baeec5eff8c7702b0d944151f06d75b27391196fb1c84afce73f41cb5d81117d":
-        r"^E2: ambiguous Int32 encoding in record 10$",
-}
+# Reviewed strict-decoder baseline. Key by content hash so a renamed or
+# replaced fixture cannot inherit an expected failure by accident.
+KNOWN_UNSUPPORTED: dict[str, str] = {}
 
 
 @lru_cache(maxsize=None)
@@ -119,17 +85,13 @@ def test_num_records_is_stable_across_calls() -> None:
 
 
 def test_amazon_int32_prices_use_the_valid_exact_interpretation() -> None:
-    """Reject the ambiguous row while preserving reviewed later prices."""
+    """Verify reviewed Amazon Int32 price rows decode cleanly."""
     amazon_hash = "9291a2eb0e072dbfb8b49757b5f06374d6ef8af1470921b1ad05c254ddb16262"
     path = next((item for item in ALL_FILES if _digest(item) == amazon_hash), None)
     if path is None:
         pytest.skip("reviewed Amazon fixture not present")
-    with Reader(str(path)) as reader:
-        with pytest.raises(openyxdb.FormatError, match=r"ambiguous Int32 encoding in record 32$"):
-            reader.read_columns_subset(
-                ["product_id", "discounted_price", "actual_price"], 32, 1
-            )
     expected = {
+        32: ("B0BLV1GNLN", 6_490, 9_990),
         43: ("B0B997FBZT", 35_999, 49_990),
         60: ("B0B15GSPQW", 47_990, 70_900),
     }

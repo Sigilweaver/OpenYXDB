@@ -18,8 +18,6 @@
 #include "e2/E2Reader.h"
 #include "e2/E2Snappy.h"
 
-#include <algorithm>
-#include <array>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -219,10 +217,7 @@ std::string FormatDate(int64_t day_serial) {
 
 // Time of day is stored in centiseconds. The output has whole-second
 // resolution, so a fraction or a value of 24 hours or more is an error instead
-// of being cut off or printed as an hour that does not exist. Decoders only
-// record the value (E2Cell::integer); the check runs once a row has been
-// accepted, because decoding is also used to probe candidate layouts and a
-// failure there means "not this layout", not "bad file".
+// of being cut off or printed as an hour that does not exist.
 void CheckTimeOfDay(uint64_t centi, const char* what) {
     if (centi >= 24ull * 3600ull * 100ull)
         Fail(std::string("E2 ") + what + ": time of day " + std::to_string(centi) +
@@ -296,36 +291,47 @@ E2Cell DecodeBool(const uint8_t* p, size_t len, size_t* consumed) {
     Fail("E2 Bool: invalid prefix");
 }
 
-// Compact int with configurable base (6 for byte/int16/int32/int64).
+// Width-tagged compact integer decoder:
+//   0x06 -> 0 (0 payload bytes)
+//   0x07 -> 1 byte, unsigned (0..255)
+//   0x08 -> 2 bytes, signed little-endian (sign-extended)
+//   0x09 -> 4 bytes, signed little-endian (sign-extended)
+//   0x0A -> 8 bytes, signed little-endian
 E2Cell DecodeCompactInt(const uint8_t* p, size_t len, size_t* consumed,
-                        uint8_t base, uint8_t null_byte, int max_bytes,
-                        bool is_unsigned = false) {
+                        uint8_t null_byte, int max_bytes) {
     NeedBytes(1, len, "Int");
     uint8_t prefix = p[0];
     if (prefix == null_byte) { *consumed = 1; return E2Cell::MakeNull(); }
-    if (prefix < base) Fail("E2 Int: invalid prefix");
-    int n = prefix - base;
-    if (n == 0) { *consumed = 1; return E2Cell::MakeInt(0); }
-    if (n > max_bytes) Fail("E2 Int: prefix exceeds type width");
-    NeedBytes(1 + n, len, "Int payload");
-    uint64_t raw = 0;
-    for (int i = 0; i < n; ++i)
-        raw |= static_cast<uint64_t>(p[1 + i]) << (8 * i);
-    // Sign-extend from `n` bytes into int64. For sub-8-byte sources we
-    // sign-extend so e.g. Int32 -1 (`0x0A FF FF FF FF`) becomes -1.
-    int64_t value;
-    if (n == max_bytes && max_bytes < 8 && !is_unsigned) {
-        // sign-extend
-        uint64_t sign_bit = 1ull << (n * 8 - 1);
-        if (raw & sign_bit) raw |= ~((1ull << (n * 8)) - 1);
-        value = static_cast<int64_t>(raw);
-    } else if (n == 8) {
-        value = static_cast<int64_t>(raw);
-    } else {
-        // partial-width positive value, never sign-extend
-        value = static_cast<int64_t>(raw);
+    int n = -1;
+    switch (prefix) {
+        case 0x06: n = 0; break;
+        case 0x07: n = 1; break;
+        case 0x08: n = 2; break;
+        case 0x09: n = 4; break;
+        case 0x0A: n = 8; break;
+        default: Fail("E2 Int: invalid prefix");
     }
-    *consumed = 1 + n;
+    if (n > max_bytes) Fail("E2 Int: prefix exceeds type width");
+    if (n == 0) { *consumed = 1; return E2Cell::MakeInt(0); }
+    NeedBytes(1 + static_cast<size_t>(n), len, "Int payload");
+    int64_t value = 0;
+    if (n == 1) {
+        value = static_cast<int64_t>(p[1]);
+    } else if (n == 2) {
+        uint16_t raw = LoadU16LE(p + 1);
+        int16_t signed_val = 0;
+        std::memcpy(&signed_val, &raw, sizeof(signed_val));
+        value = static_cast<int64_t>(signed_val);
+    } else if (n == 4) {
+        uint32_t raw = LoadU32LE(p + 1);
+        int32_t signed_val = 0;
+        std::memcpy(&signed_val, &raw, sizeof(signed_val));
+        value = static_cast<int64_t>(signed_val);
+    } else {
+        uint64_t raw = LoadU64LE(p + 1);
+        std::memcpy(&value, &raw, sizeof(value));
+    }
+    *consumed = 1 + static_cast<size_t>(n);
     return E2Cell::MakeInt(value);
 }
 
@@ -333,16 +339,14 @@ E2Cell DecodeFloat(const uint8_t* p, size_t len, size_t* consumed) {
     NeedBytes(1, len, "Float");
     uint8_t prefix = p[0];
     if (prefix == kNullFloat) { *consumed = 1; return E2Cell::MakeNull(); }
-    if (prefix < 0x07) Fail("E2 Float: invalid prefix");
-    if (prefix == 0x07)       { *consumed = 1; return E2Cell::MakeDouble(0.0); }
-    int n = prefix - 0x07;
-    if (n < 1 || n > 4) Fail("E2 Float: invalid prefix");
-    NeedBytes(1 + n, len, "Float payload");
-    uint8_t buf[4] = {0,0,0,0};
-    std::memcpy(buf, p + 1, n);
-    float f;
-    std::memcpy(&f, buf, 4);
-    *consumed = 1 + n;
+    if (prefix == 0x06)       { *consumed = 1; return E2Cell::MakeDouble(0.0); }
+    if (prefix != 0x0B)       Fail("E2 Float: invalid prefix");
+    NeedBytes(5, len, "Float payload");
+    static_assert(sizeof(float) == sizeof(uint32_t), "IEEE-754 32-bit float required");
+    uint32_t bits = LoadU32LE(p + 1);
+    float f = 0.0f;
+    std::memcpy(&f, &bits, sizeof(f));
+    *consumed = 5;
     return E2Cell::MakeDouble(static_cast<double>(f));
 }
 
@@ -675,11 +679,6 @@ struct E2Reader::Impl {
     // For 0x11 (string-style) refs we use the most recent blob block
     // as the concatenated source.
     std::vector<uint8_t>* lastBlob{nullptr};
-
-    bool hasDateFlag{false};
-    bool dateFlagDetected{false};
-    bool hasInt32{false};
-    uint8_t int32Base{6};
 };
 
 E2Reader::~E2Reader() = default;
@@ -711,10 +710,6 @@ E2Reader::E2Reader(const std::string& path) : m_impl(std::make_unique<Impl>()) {
     m_impl->file.Read(m_metaXml.data(), meta_size, "metadata");
 
     ParseMetaXml(m_metaXml, m_schema);
-    m_impl->hasInt32 = std::any_of(
-        m_schema.begin(), m_schema.end(), [](const E2FieldMeta& field) {
-            return field.type == E2FieldType::Int32;
-        });
     // Record count is computed lazily on demand.
 }
 
@@ -724,77 +719,19 @@ E2Reader::E2Reader(const std::string& path) : m_impl(std::make_unique<Impl>()) {
 
 namespace {
 
-// Try to decode a record with a given date-flag setting; return bytes
-// consumed before any error. Used by the date-flag auto-detector.
-size_t TryDecodeRecord(const std::vector<E2FieldMeta>& fields,
-                       const uint8_t* p, size_t len, bool has_date_flag,
-                       uint8_t int32_base) {
-    size_t off = 0;
-    bool first_date = true;
-    for (const auto& f : fields) {
-        bool is_date = (f.type == E2FieldType::Date);
-        try {
-            if (is_date && first_date && has_date_flag) {
-                if (off >= len || p[off] != 0x00) return off;
-                off += 1;
-            }
-            size_t c = 0;
-            switch (f.type) {
-                case E2FieldType::Bool:
-                    DecodeBool(p + off, len - off, &c); break;
-                case E2FieldType::Byte:
-                    DecodeCompactInt(p + off, len - off, &c, 6, kNullByte, 1, true); break;
-                case E2FieldType::Int16:
-                    DecodeCompactInt(p + off, len - off, &c, 6, kNullInt16, 2); break;
-                case E2FieldType::Int32:
-                    DecodeCompactInt(p + off, len - off, &c, int32_base, kNullInt32, 4); break;
-                case E2FieldType::Int64:
-                    DecodeCompactInt(p + off, len - off, &c, 6, kNullInt64, 8); break;
-                case E2FieldType::Float:
-                    DecodeFloat(p + off, len - off, &c); break;
-                case E2FieldType::Double:
-                    DecodeDouble(p + off, len - off, &c); break;
-                case E2FieldType::String:
-                case E2FieldType::WString:
-                case E2FieldType::V_String:
-                case E2FieldType::V_WString:
-                    DecodeStringLike(p + off, len - off, &c, kNullString, 0x01, 0x11); break;
-                case E2FieldType::Date:
-                    DecodeDate(p + off, len - off, &c); break;
-                case E2FieldType::DateTime:
-                    DecodeDateTime(p + off, len - off, &c); break;
-                case E2FieldType::Time:
-                    DecodeTime(p + off, len - off, &c); break;
-                case E2FieldType::FixedDecimal:
-                    DecodeFixedDecimal(p + off, len - off, &c); break;
-                case E2FieldType::Blob:
-                    DecodeBlobOrSpatial(p + off, len - off, &c, 0x02, 0x12, kNullString); break;
-                case E2FieldType::SpatialObj:
-                    DecodeBlobOrSpatial(p + off, len - off, &c, 0x03, 0x13, kNullSpatial); break;
-            }
-            off += c;
-            if (is_date) first_date = false;
-        } catch (const E2FormatError&) {
-            return off;
-        }
-    }
-    return off;
-}
-
 E2Cell DecodeOneField(const E2FieldMeta& f,
-                      const uint8_t* p, size_t len, size_t* consumed,
-                      uint8_t int32_base) {
+                      const uint8_t* p, size_t len, size_t* consumed) {
     switch (f.type) {
         case E2FieldType::Bool:
             return DecodeBool(p, len, consumed);
         case E2FieldType::Byte:
-            return DecodeCompactInt(p, len, consumed, 6, kNullByte, 1, true);
+            return DecodeCompactInt(p, len, consumed, kNullByte, 1);
         case E2FieldType::Int16:
-            return DecodeCompactInt(p, len, consumed, 6, kNullInt16, 2);
+            return DecodeCompactInt(p, len, consumed, kNullInt16, 2);
         case E2FieldType::Int32:
-            return DecodeCompactInt(p, len, consumed, int32_base, kNullInt32, 4);
+            return DecodeCompactInt(p, len, consumed, kNullInt32, 4);
         case E2FieldType::Int64:
-            return DecodeCompactInt(p, len, consumed, 6, kNullInt64, 8);
+            return DecodeCompactInt(p, len, consumed, kNullInt64, 8);
         case E2FieldType::Float:
             return DecodeFloat(p, len, consumed);
         case E2FieldType::Double:
@@ -820,180 +757,27 @@ E2Cell DecodeOneField(const E2FieldMeta& f,
     Fail("E2: unhandled field type");
 }
 
-// Decode using one file-wide Int32 prefix base and require exact framing.
-bool DecodeRecordUniform(const std::vector<E2FieldMeta>& fields,
-                         const uint8_t* p, size_t len, bool has_date_flag,
-                         uint8_t int32_base, std::vector<E2Cell>& output,
-                         bool* saw_ambiguous_prefix = nullptr) {
+void DecodeRecord(const std::vector<E2FieldMeta>& fields,
+                  const uint8_t* p, size_t len,
+                  std::vector<E2Cell>& output,
+                  int64_t record_index) {
     output.clear();
     output.reserve(fields.size());
-    if (saw_ambiguous_prefix) *saw_ambiguous_prefix = false;
     size_t off = 0;
-    bool first_date = true;
-    try {
-        for (const auto& field : fields) {
-            const bool is_date = field.type == E2FieldType::Date;
-            if (is_date && first_date && has_date_flag) {
-                if (off >= len || p[off] != 0x00) return false;
-                ++off;
-            }
-            if (saw_ambiguous_prefix && field.type == E2FieldType::Int32 &&
-                off < len && p[off] == 0x09)
-                *saw_ambiguous_prefix = true;
-            size_t consumed = 0;
-            output.push_back(DecodeOneField(
-                field, p + off, len - off, &consumed, int32_base));
-            off += consumed;
-            if (is_date) first_date = false;
+    for (const auto& field : fields) {
+        size_t consumed = 0;
+        try {
+            output.push_back(DecodeOneField(field, p + off, len - off, &consumed));
+        } catch (const E2FormatError& err) {
+            Fail("E2: failed to decode record " + std::to_string(record_index) +
+                 ", field '" + field.name + "': " + err.what());
         }
-    } catch (const E2FormatError&) {
-        output.clear();
-        return false;
+        off += consumed;
     }
     if (off != len) {
-        output.clear();
-        return false;
+        Fail("E2: failed to decode record " + std::to_string(record_index) +
+             ": " + std::to_string(len - off) + " trailing byte(s) after declared fields");
     }
-    return true;
-}
-
-enum class MixedDecodeResult { None, Unique, Ambiguous, SearchLimit };
-
-bool SameCell(const E2Cell& left, const E2Cell& right) {
-    if (left.kind != right.kind) return false;
-    switch (left.kind) {
-        case E2Cell::Kind::Null: return true;
-        case E2Cell::Kind::Bool: return left.boolean == right.boolean;
-        case E2Cell::Kind::Int64: return left.integer == right.integer;
-        case E2Cell::Kind::Double:
-            return std::memcmp(&left.real, &right.real, sizeof(double)) == 0;
-        case E2Cell::Kind::Text: return left.text == right.text;
-        case E2Cell::Kind::Bytes: return left.bytes == right.bytes;
-        case E2Cell::Kind::Reference:
-            return left.referenceTag == right.referenceTag &&
-                   left.bytes == right.bytes;
-    }
-    return false;
-}
-
-bool SameRow(const std::vector<E2Cell>& left, const std::vector<E2Cell>& right) {
-    if (left.size() != right.size()) return false;
-    for (size_t i = 0; i < left.size(); ++i)
-        if (!SameCell(left[i], right[i])) return false;
-    return true;
-}
-
-// Some corpus producers mix the two observed Int32 prefix bases within one
-// record. Count complete parses, capped at two, then reconstruct the sole
-// path. Layered dynamic programming prevents recursion and exponential
-// backtracking; the state budget also bounds adversarial wide records.
-MixedDecodeResult DecodeRecordMixedUnique(
-        const std::vector<E2FieldMeta>& fields,
-        const uint8_t* p, size_t len, bool has_date_flag,
-        uint8_t preferred_int32_base, std::vector<E2Cell>& output) {
-    constexpr size_t kMaxSearchStates = 8192;
-    const uint8_t alternate_int32_base =
-        preferred_int32_base == 5 ? uint8_t{6} : uint8_t{5};
-    struct Node {
-        uint8_t paths{0};
-        size_t previous{0};
-        uint8_t int32_base{6};
-    };
-    struct Candidate {
-        E2Cell cell;
-        size_t consumed{0};
-        uint8_t int32_base{6};
-    };
-    std::vector<std::unordered_map<size_t, Node>> layers(fields.size() + 1);
-    layers[0].emplace(0, Node{1, 0, preferred_int32_base});
-    size_t states = 1;
-
-    auto field_offset = [&](size_t field_index, size_t off, size_t* adjusted) {
-        *adjusted = off;
-        if (!has_date_flag || fields[field_index].type != E2FieldType::Date)
-            return true;
-        bool first_date = true;
-        for (size_t i = 0; i < field_index; ++i) {
-            if (fields[i].type == E2FieldType::Date) {
-                first_date = false;
-                break;
-            }
-        }
-        if (!first_date) return true;
-        if (*adjusted >= len || p[*adjusted] != 0x00) return false;
-        ++*adjusted;
-        return true;
-    };
-
-    auto candidates = [&](size_t field_index, size_t off,
-                          std::array<Candidate, 2>& decoded) {
-        const auto& field = fields[field_index];
-        const uint8_t bases[2] = {preferred_int32_base, alternate_int32_base};
-        const size_t base_count = field.type == E2FieldType::Int32 &&
-                                  off < len && p[off] == 0x09 ? 2 : 1;
-        size_t count = 0;
-        for (size_t i = 0; i < base_count; ++i) {
-            size_t consumed = 0;
-            try {
-                E2Cell cell = DecodeOneField(
-                    field, p + off, len - off, &consumed, bases[i]);
-                bool duplicate = false;
-                for (size_t j = 0; j < count; ++j)
-                    duplicate = duplicate || decoded[j].consumed == consumed;
-                if (!duplicate)
-                    decoded[count++] = {std::move(cell), consumed, bases[i]};
-            } catch (const E2FormatError&) {
-                // This base is not valid at this byte offset.
-            }
-        }
-        return count;
-    };
-
-    for (size_t field_index = 0; field_index < fields.size(); ++field_index) {
-        auto& next = layers[field_index + 1];
-        for (const auto& entry : layers[field_index]) {
-            size_t adjusted = 0;
-            if (!field_offset(field_index, entry.first, &adjusted)) continue;
-            std::array<Candidate, 2> decoded;
-            const size_t count = candidates(field_index, adjusted, decoded);
-            for (size_t i = 0; i < count; ++i) {
-                const size_t next_offset = adjusted + decoded[i].consumed;
-                if (next_offset > len) continue;
-                auto inserted = next.emplace(
-                    next_offset,
-                    Node{entry.second.paths, entry.first,
-                         decoded[i].int32_base});
-                if (inserted.second) {
-                    if (++states > kMaxSearchStates)
-                        return MixedDecodeResult::SearchLimit;
-                } else {
-                    inserted.first->second.paths = static_cast<uint8_t>(
-                        std::min<int>(2, inserted.first->second.paths +
-                                            entry.second.paths));
-                }
-            }
-        }
-        if (next.empty()) return MixedDecodeResult::None;
-    }
-
-    auto complete = layers.back().find(len);
-    if (complete == layers.back().end()) return MixedDecodeResult::None;
-    if (complete->second.paths > 1) return MixedDecodeResult::Ambiguous;
-
-    output.resize(fields.size());
-    size_t off = len;
-    for (size_t field_index = fields.size(); field_index-- > 0;) {
-        const auto node = layers[field_index + 1].at(off);
-        size_t adjusted = 0;
-        if (!field_offset(field_index, node.previous, &adjusted))
-            return MixedDecodeResult::None;
-        size_t consumed = 0;
-        output[field_index] = DecodeOneField(
-            fields[field_index], p + adjusted, len - adjusted, &consumed,
-            node.int32_base);
-        off = node.previous;
-    }
-    return off == 0 ? MixedDecodeResult::Unique : MixedDecodeResult::None;
 }
 
 // Frame variable-length records inside a decompressed block.
@@ -1031,33 +815,6 @@ void FrameRecords(const std::vector<uint8_t>& block, std::vector<Span>& out) {
     if (pos != block.size())
         Fail("E2: " + std::to_string(block.size() - pos) +
              " unread bytes after the last record of a block");
-}
-
-uint8_t DetectInt32Base(const std::vector<E2FieldMeta>& fields,
-                        const std::vector<uint8_t>& block,
-                        const std::vector<Span>& spans,
-                        bool has_date_flag) {
-    if (std::none_of(fields.begin(), fields.end(), [](const E2FieldMeta& field) {
-            return field.type == E2FieldType::Int32;
-        })) {
-        return 6;
-    }
-
-    auto score = [&](uint8_t base) {
-        size_t complete = 0;
-        size_t consumed_total = 0;
-        const size_t sample_size = std::min<size_t>(spans.size(), 128);
-        for (size_t i = 0; i < sample_size; ++i) {
-            const auto& span = spans[i];
-            const size_t consumed = TryDecodeRecord(
-                fields, block.data() + span.offset, span.length, has_date_flag, base);
-            complete += consumed == span.length;
-            consumed_total += consumed;
-        }
-        return std::make_pair(complete, consumed_total);
-    };
-
-    return score(5) > score(6) ? 5 : 6;
 }
 
 }  // anonymous namespace
@@ -1224,97 +981,12 @@ void E2Reader::ReadColumnsSubset(const std::vector<size_t>& projection,
         spans.clear();
         FrameRecords(decompressed, spans);
 
-        // Auto-detect the date-flag byte on the first non-empty record block.
-        if (!m_impl->dateFlagDetected && !spans.empty()) {
-            bool any_date = false;
-            for (const auto& f : m_schema)
-                if (f.type == E2FieldType::Date) { any_date = true; break; }
-            if (any_date) {
-                const auto& span = spans[0];
-                const uint8_t* p = decompressed.data() + span.offset;
-                size_t without = TryDecodeRecord(
-                    m_schema, p, span.length, false, m_impl->int32Base);
-                size_t with = TryDecodeRecord(
-                    m_schema, p, span.length, true, m_impl->int32Base);
-                m_impl->hasDateFlag = with > without;
-            }
-            m_impl->int32Base = DetectInt32Base(
-                m_schema, decompressed, spans, m_impl->hasDateFlag);
-            if (any_date) {
-                const auto& span = spans[0];
-                const uint8_t* p = decompressed.data() + span.offset;
-                size_t without = TryDecodeRecord(
-                    m_schema, p, span.length, false, m_impl->int32Base);
-                size_t with = TryDecodeRecord(
-                    m_schema, p, span.length, true, m_impl->int32Base);
-                m_impl->hasDateFlag = with > without;
-            }
-            m_impl->dateFlagDetected = true;
-        }
-
         for (const auto& span : spans) {
             if (skipped < offset) { ++skipped; continue; }
             if (limit >= 0 && produced >= limit) { reached_limit = true; break; }
 
             const uint8_t* base = decompressed.data() + span.offset;
-            if (m_impl->hasInt32) {
-                const uint8_t alternate_base = m_impl->int32Base == 5 ? 6 : 5;
-                std::vector<E2Cell> alternate_row;
-                bool preferred_saw_09 = false;
-                bool alternate_saw_09 = false;
-                const bool preferred_exact = DecodeRecordUniform(
-                    m_schema, base, span.length, m_impl->hasDateFlag,
-                    m_impl->int32Base, row, &preferred_saw_09);
-                const bool alternate_exact = DecodeRecordUniform(
-                    m_schema, base, span.length, m_impl->hasDateFlag,
-                    alternate_base, alternate_row, &alternate_saw_09);
-
-                // Prefix 0x09 is the only corpus-observed per-field width
-                // ambiguity, so mixed searches branch only there. Complete
-                // uniform parses under both bases must still agree on values.
-                if (preferred_exact && alternate_exact &&
-                    !preferred_saw_09 && !alternate_saw_09) {
-                    if (!SameRow(row, alternate_row))
-                        Fail("E2: ambiguous Int32 encoding in record " +
-                             std::to_string(skipped + produced));
-                    // Both encodings produce the same row. Keep `row`.
-                } else {
-                    std::vector<E2Cell> preferred_mixed;
-                    std::vector<E2Cell> alternate_mixed;
-                    const auto preferred_result = DecodeRecordMixedUnique(
-                        m_schema, base, span.length, m_impl->hasDateFlag,
-                        m_impl->int32Base, preferred_mixed);
-                    const auto alternate_result = DecodeRecordMixedUnique(
-                        m_schema, base, span.length, m_impl->hasDateFlag,
-                        alternate_base, alternate_mixed);
-                    if (preferred_result == MixedDecodeResult::SearchLimit ||
-                        alternate_result == MixedDecodeResult::SearchLimit)
-                        Fail("E2: Int32 ambiguity search limit exceeded in record " +
-                             std::to_string(skipped + produced));
-                    if (preferred_result == MixedDecodeResult::Ambiguous ||
-                        alternate_result == MixedDecodeResult::Ambiguous ||
-                        (preferred_result == MixedDecodeResult::Unique &&
-                         alternate_result == MixedDecodeResult::Unique &&
-                         !SameRow(preferred_mixed, alternate_mixed)))
-                        Fail("E2: ambiguous Int32 encoding in record " +
-                             std::to_string(skipped + produced));
-                    if (preferred_result == MixedDecodeResult::Unique) {
-                        row = std::move(preferred_mixed);
-                    } else if (alternate_result == MixedDecodeResult::Unique) {
-                        row = std::move(alternate_mixed);
-                    } else {
-                        Fail("E2: failed to decode record " +
-                             std::to_string(skipped + produced) +
-                             ": no exact match for the declared schema");
-                    }
-                }
-            } else if (!DecodeRecordUniform(
-                           m_schema, base, span.length, m_impl->hasDateFlag,
-                           m_impl->int32Base, row)) {
-                Fail("E2: failed to decode record " +
-                     std::to_string(skipped + produced) +
-                     ": no exact match for the declared schema");
-            }
+            DecodeRecord(m_schema, base, span.length, row, skipped + produced);
             // Resolve any blob refs in projected fields.
             for (size_t pi = 0; pi < projection.size(); ++pi) {
                 size_t idx = projection[pi];
