@@ -31,10 +31,8 @@ sniffed at open time and the appropriate decoder is selected. New files written
 through `openyxdb.Writer` use the original format.
 
 The newer E2 layout is only partially documented. Its reader validates record
-framing and rejects ambiguous integer encodings, invalid scalar prefixes, and
-unresolved blob references rather than returning guessed values. A bounded set
-of producer variants is therefore known to fail explicitly until their byte
-encoding can be verified.
+framing and rejects invalid scalar prefixes, trailing record bytes, and
+unresolved blob references rather than returning guessed values.
 
 ## Choosing between OpenYXDB and SigilYX
 
