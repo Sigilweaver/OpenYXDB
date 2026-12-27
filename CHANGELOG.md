@@ -6,6 +6,8 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+## [2.0.1] - 2026-12-26
+
 ### Fixed
 
 - E2 reader: compact integers now decode using width tags (`0x06` = 0, `0x07` =
