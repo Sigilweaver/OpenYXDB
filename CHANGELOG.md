@@ -6,6 +6,8 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+## [2.0.1] - 2026-12-26
+
 ### Fixed
 
 - E2 reader: compact integers now decode using width tags (`0x06` = 0, `0x07` =
@@ -23,6 +25,8 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 - `CITATION.cff` identifies the Zenodo concept DOI (10.5281/zenodo.20470610),
   which resolves to the latest archived version, instead of the DOI of the
   1.4.1 version record.
+- `CITATION.cff` now gives the license as GPL-3.0-only, matching `LICENSE`. It
+  listed Apache-2.0.
 
 ## [2.0.0] - 2026-11-19
 
